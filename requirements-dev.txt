@@ -1,0 +1,2 @@
+# 集成测试使用的纯 Python MySQL 驱动；sql/books.sql 本身不依赖它。
+PyMySQL==1.1.2
