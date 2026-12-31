@@ -1,4 +1,4 @@
 # 集成测试使用的纯 Python MySQL 驱动；sql/ 下的脚本本身不依赖它。
-PyMySQL==1.1.2
+PyMySQL==1.2.4
 # MySQL 8 默认认证插件 caching_sha2_password 需要它；MariaDB 本机验证时可不装。
 cryptography==51.0.1
