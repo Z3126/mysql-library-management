@@ -474,7 +474,8 @@ class ViewTests(DatabaseTestCase):
         borrow_cols = [
             r[0] for r in self.rows(
                 "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
-                "WHERE TABLE_SCHEMA=%s AND TABLE_NAME='user_book_borrow_view'", DATABASE,
+                "WHERE TABLE_SCHEMA=%s AND TABLE_NAME='user_book_borrow_view' "
+                "ORDER BY ORDINAL_POSITION", DATABASE,
             )
         ]
         self.assertEqual(
