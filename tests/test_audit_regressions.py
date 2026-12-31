@@ -133,6 +133,14 @@ class AuditRegressionTests(DatabaseTestCase):
         # 不能 DROP 这些对象。先由 root 清掉上一轮安装留下的视图/例程/触发器，
         # 让 audit_definer 执行的是“受限账号全新安装”，而不是接管 root 的对象。
         self.drop_program_objects()
+        # MySQL 8 默认开启 binlog；此时创建存储函数/触发器要求创建者具有
+        # SET_USER_ID/SUPER，或服务端临时开启 log_bin_trust_function_creators。
+        # 后者是仅为“受限账号能否安装函数与触发器”而设的测试前置条件，测试后恢复。
+        log_bin, trust_creators = self.rows(
+            "SELECT @@GLOBAL.log_bin, @@GLOBAL.log_bin_trust_function_creators")[0]
+        relax_trust = bool(log_bin) and not bool(trust_creators)
+        if relax_trust:
+            self.execute("SET GLOBAL log_bin_trust_function_creators = 1")
         self.drop_user(DEFINER_USER)
         self.drop_user(READER_USER)
         self.drop_user(APP_USER)
@@ -188,6 +196,8 @@ class AuditRegressionTests(DatabaseTestCase):
             finally:
                 app.close()
         finally:
+            if relax_trust:
+                self.execute("SET GLOBAL log_bin_trust_function_creators = 0")
             self.execute(f"DROP USER IF EXISTS {quoted(DEFINER_USER)}")
             self.execute(f"DROP USER IF EXISTS {quoted(READER_USER)}")
             self.execute(f"DROP USER IF EXISTS {quoted(APP_USER)}")
