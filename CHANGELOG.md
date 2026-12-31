@@ -1,34 +1,45 @@
 # 更新记录
 
-## 2026-12-31
+## 2026-12-31 · 数据库审计整改
 
-本次为课程数据库项目的安全与一致性整改，SQL 行为有变化，详见下面“语义与升级注意”。
+本次整改针对 SQL 层的安全、一致性与文档真实性，所有行为变化都由真实 MySQL/MariaDB 回归测试覆盖。
 
-### 变更
+### 安全与权限
 
-- **拆分 SQL 入口（P0-05）**：删除 `sql/books.sql`，拆为 `sql/init.sql`（`CREATE DATABASE IF NOT EXISTS`、`CREATE TABLE IF NOT EXISTS`，不执行删库/删表/清空；重复执行保留已有表数据，只重建视图、函数、存储过程、触发器）和 `sql/reset.sql`（顶部显著标注“仅限本地课程环境，执行前确认库名”，第一条可执行语句是 `DROP DATABASE IF EXISTS books`）。其余 SQL 拆为 `tables.sql`、`seed.sql`、`views.sql`、`functions.sql`、`procedures.sql`、`triggers.sql`、`check.sql`；载入顺序为 tables → seed → views → functions → procedures → triggers → check。
-- **示例数据幂等**：`seed.sql` 仅在 `dept` 表为空时写入示例行，重复执行或对已有数据的库执行不会覆盖、不会重复插入。
-- **库存防绕过（P0-05）**：新增 `trg_borrow_status_guard`（BEFORE UPDATE `book_borrow`）与 `trg_borrow_delete_guard`（BEFORE DELETE `book_borrow`）。直接 `UPDATE borrow_status`（含 0→1、0→2、1→0、3→0、3→1）及直接修改借阅人/图书被 `SIGNAL SQLSTATE '45000'` 拒绝；直接 `DELETE` 借阅行被无条件拒绝。正常借出、归还、遗失路径不受阻，库存不双补。触发器总数 7 → 9。
-- **外键（P0-05）**：`book_classify.parent_id` 改为可空并新增自引用外键 `fk_classify_parent`（`ON DELETE RESTRICT`），顶级分类用 `NULL` 表示；`price_log.book_id` 新增外键 `fk_price_log_book`；其余外键统一显式 `ON DELETE RESTRICT`。外键总数 9 → 11。被引用父记录不能删除，父分类有子分类时删除被拒，不存在的父键插入/更新失败。
-- **事务归属（P0-05）**：`p_borrow_transaction` 移除内部 `START TRANSACTION` / `COMMIT` / `ROLLBACK`，只保留 `SELECT ... FOR UPDATE`、校验、插入借阅与 `CONTINUE HANDLER` 消息处理。调用方必须自己开启事务、读取 `@msg`、按“借阅成功”前缀决定 `COMMIT` 或 `ROLLBACK`。测试与示例脚本 `examples/borrow_transaction_demo.py` 均已改为调用方掌控事务。
-- **测试**：`tests/test_database.py` 从 40 项扩到 56 项。更新了因重构而变化的结构期望（触发器 9、外键 11、顶级分类 `parent_id IS NULL`、并发测试先写合法归还记录以配合状态守卫），新增初始化安全/幂等、外键行为、库存防绕过、调用方事务控制回归测试；外键元数据断言改为 `information_schema.REFERENTIAL_CONSTRAINTS` 加源码显式 `ON DELETE RESTRICT` 检查（兼容 MySQL 将 RESTRICT/NO ACTION 视为等价），视图 Top3 测试固定并列排序。
-- **CI（P0-01）**：新增 `.github/workflows/database.yml`，在 `push` / `pull_request`（`main`）与 `workflow_dispatch` 时启动 `mysql:8.0` 服务容器（`mysqladmin ping` 健康检查），安装 Python 3.12、`requirements-dev.txt` 和 MySQL 客户端，注入一次性 CI 测试口令 `MYSQL_PWD`，执行 `sql/init.sql` 后运行 `python -m unittest discover -s tests -v`。README 顶部加入真实 Actions badge；本机未运行过 MySQL 8.0，首次 CI 结果以 Actions 记录为准。
-- **依赖（P2-16）**：`requirements-dev.txt` 保留 `PyMySQL==1.1.2`，新增 `cryptography==51.0.1`（MySQL 8 默认 `caching_sha2_password` 需要）；新增 `.github/dependabot.yml`（pip 根目录 + GitHub Actions，每周检查）。
-- **文档与格式（P2-17）**：重写 `README.md` 与 `docs/schema.md`，新增 `.editorconfig` 与 `examples/borrow_transaction_demo.py`。未改变 SQL 文件的缩进格式。
+- **全部视图、函数、存储过程、触发器改为 `SQL SECURITY INVOKER`**，并使用 `DEFINER=CURRENT_USER`（安装账号），移除对固定安装者账号或 SUPER 的依赖。回归验证：用临时账号安装后删除该账号，受限读者账号在默认库为空时跨库读取全部 10 个视图成功，应用账号调用全部函数与报表过程成功。
+- **最小权限应用账号**：新增 `tools/install_app_user.py`，可重复执行，授予 `books.*` 的 `SELECT, INSERT, UPDATE, DELETE` 与每个例程的 `EXECUTE`，不授予 DDL、`GRANT OPTION`、`FILE`、`SUPER`。INVOKER 视图依赖调用者的表级 SELECT，INVOKER 例程依赖调用者的 EXECUTE；回归验证应用账号可完成借书、还书、遗失登记、改价审计、取消预约、读取全部视图，同时 `CREATE TABLE` 被拒绝。
+- **用户表凭据与个人敏感列移除**：删除口令哈希列、证件号列与手机号列，用户表只保留业务资料字段；种子数据不再写入口令哈希。`v_user_safe_info` 只输出业务列，无需视图级脱敏。角色表删除装饰性权限字符串列，角色表只保留编号与名称；种子、视图与测试同步更新。
+
+### 一致性与业务规则
+
+- **同人同书唯一活跃借阅**：`book_borrow` 新增 STORED 生成列 `active_key = IF(borrow_status IN (0,2), 1, NULL)` 与唯一索引 `uk_borrow_active (user_id, book_id, active_key)`。同一用户同一本书同时最多一条未还或遗失记录；归还后 `active_key` 为 NULL，可重新借阅同一本书，历史行全部保留。
+- **借期 30 天成为数据库约束**：`trg_before_borrow_check` 对任意来源的 `INSERT book_borrow` 校验 `due_date = borrow_date + INTERVAL 30 DAY`，错误信息“借期必须为30天（due_date = borrow_date + 30天）”。过程借书与直接插入同样受约束；种子历史统一为 30 天借期。
+- **遗失扣减馆藏总量且不下溢**：`trg_auto_lose` 锁定图书行，先校验 `total` 存在且不小于 1，再执行 `total = total − 1` 并把借阅状态改为已遗失；`stock` 不变，库存口径 `stock = total − 未还数` 保持成立（遗失记录不再占用在架库存，也不计入馆藏总量）。数据已不一致（`total` 不足）时 SIGNAL 拒绝，状态与 `total` 均不变。
+- **逾期口径消除双关**：`v_overdue_records` 改为只按 `due_date < CURDATE()` 判定未归还记录；`f_calc_fine` 的逾期天数按借出日 + 30 天（即 `due_date`）计算，不再使用第二次 30 天阈值。`trg_before_borrow_check` 的 30 天校验改名并加清晰注释，函数与视图使用一致的到期定义。
+- **Top3 并列确定性**：`v_top_reader` 改用窗口函数 `DENSE_RANK() OVER (ORDER BY borrow_count DESC)` 并保留全部 `rank_no <= 3` 的并列行，同排名按 `user_id` 升序；`p_top_reader_report` 输出并列同名的全部行，不再用 `LIMIT` 截断并列。
+- **分类资产不重复汇总**：`v_classify_assets` 只按直属分类连接在架图书（`k.classify_id = c.classify_id AND k.is_archived = 0`），父分类不再累加子分类图书；`p_generate_report` 使用同一口径。回归验证父子分类同时存在时各分类金额之和等于在架图书 `SUM(price*stock)`。
+- **图书软归档**：`book` 增加 `is_archived`（默认 0，CHECK 0/1），新增 `p_archive_book(IN p_book_id, OUT p_msg)`；仍有未还借阅、图书不存在或已归档时拒绝。归档保留所有行与历史，只读视图/报表排除归档图书，借阅（触发器与存储过程）拒绝已归档图书，可显式恢复。没有实现物理删除路径，借阅历史仍由守卫禁止删除。
+- **预约表诚实定位**：保留 `book_appoint` 为实验性表，README 与结构文档明确“不包含预约状态机、不提供取消/过期/通知流程”，没有添加虚假的预约触发器或过程；`chk_appoint_status` 仍校验状态取值。
+
+### 入口、初始化与 SQL 模式
+
+- **可移植入口**：新增 `tools/db_runner.py`，把 `tables → seed → views → functions → procedures → triggers → check` 拼接后经标准输入交给 `mysql` / `mariadb` 客户端，不再依赖客户端 `SOURCE` 的相对路径；任意工作目录可执行，并在脚本开头显式设置 sql_mode。
+- **真实重置护栏**：`sql/reset.sql` 与 `sql/init.sql` 改为纯说明页加提示 `SELECT`，不含可执行删库/建表语句；直接喂给客户端不会改动数据库。唯一破坏性路径是 `python tools/db_runner.py reset --reset-local-books`，缺少显式旗标或目标主机不是回环地址时在连接前拒绝，返回非零。`init` 保留已有数据，示例数据仅在 `dept` 为空时写入。
+- **显式 SQL 模式**：入口、测试连接与各 SQL 文件统一使用 `STRICT_ALL_TABLES,ONLY_FULL_GROUP_BY,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION`。
+- **移除演示视图**：`v_demo_temp` 定义已删除，视图脚本末尾保留 `DROP VIEW IF EXISTS v_demo_temp` 以清理已有库中的残留对象，最终视图数为 10。
+- **旧库迁移**：新增 `sql/migrations/20261231_audit_hardening.sql`，从上一版结构保留数据升级：条件式删除角色/用户旧列、添加归档列与 CHECK、预检重复活跃借阅后添加生成列和唯一索引、统一历史应还日期、为历史遗失记录补扣 `book.total`（不足时 SIGNAL 中止）。迁移后再运行 `python tools/db_runner.py init` 重载程序对象。`init` 本身不修改已有表结构。
+- **CI 更新**：`.github/workflows/database.yml` 的初始化步骤改为 `python tools/db_runner.py init`（不再直接把说明页喂给客户端）。
+
+### 文档与格式
+
+- 重写 `README.md` 与 `docs/schema.md`：对象计数为 10 表、11 外键、9 CHECK、10 视图、4 函数、6 过程、9 触发器；补齐最小权限账号、迁移、软归档、实验性预约、事务边界、触发器 1442 限制、SQL 模式与残余风险说明。清理旧文档中的内部整改编号与工具署名式表述；`.editorconfig` 保持有效。
 
 ### 验证记录
 
-- 本地 Windows，MariaDB 10.11.10（端口 3317），Python 3.14.6，按 `requirements-dev.txt` 新安装的 PyMySQL 1.1.2 + cryptography 51.0.1，2026-12-31 19:43：`Ran 56 tests in 50.578s`，`OK`（56/56）。此前同一套测试也以工作区既有依赖跑通过（`Ran 56 tests in 51.179s`，`OK`）。
-- 调用方事务示例脚本在本地 MariaDB 实测：成功路径输出 `p_msg: 借阅成功（book_id=1，剩余库存=997）`、`调用方决定: COMMIT`、库存 `998 -> 997`；不存在的图书输出 `借阅失败：图书不存在（book_id=999999）`、`调用方决定: ROLLBACK`，库存不变。
-- 工作流文件用 actionlint 1.7.12（启用 shellcheck、pyflakes）静态检查：0 个错误。这只是 YAML/表达式/内嵌 shell 的静态检查，不等于 GitHub Actions 已运行。
-- 首轮运行同一套 56 项时有 12 个失败：11 个是 MariaDB `SHOW CREATE TABLE` 省略默认等价 `ON DELETE RESTRICT` 的元数据断言，1 个是 `v_top_reader` 并列排序不稳定；已按上面“测试”所述修正后复跑通过。这是真实本机结果，不是对 MySQL 8.0 的实测。
+- 本机真实环境：Windows、MariaDB 10.11.10（端口 3310）、Python 3.14.6、PyMySQL 1.1.2（依赖取自工作区课程依赖目录）。最终全量命令 `python -m unittest discover -s tests -v`：`Ran 72 tests in 96.586s`，`OK`，无失败、无错误、无跳过、无警告。本地未运行 MySQL 8.0，远端由 `Database CI` 运行同一套测试。
+- 迁移脚本在同一 MariaDB 实例的临时旧结构库 `books_legacy` 上实测（不属于 `books`）：从上一版建表与种子数据升级、选中该库执行迁移、再把视图/函数/过程/触发器重载进该库。结果：`user` 仅保留 7 个业务列、`role` 仅 2 列、`book.is_archived` 存在、`book_borrow.active_key` 为 STORED 生成列且 `uk_borrow_active` 唯一索引存在；`bad_due = 0`；4 本书 `total/stock` 为 `999/998`、`1999/1998`、`499/498`、`500/499`（历史 3 条遗失各补扣 1，`stock` 不变，`stock = total − 未还数` 4/4 成立）；迁移后对象计数 10 视图、10 个 `SECURITY_TYPE=INVOKER` 例程、9 触发器、9 CHECK。再次执行迁移 `total` 不变（不重复补扣）。临时库验证后已删除。
+- 本轮整改的本地提交与远端推送、GitHub Actions 的 MySQL 8.0 运行结果在交付报告中给出；仓库内不预写未发生的 CI 结论。
 
-### 语义与升级注意
+## 更早版本
 
-- 旧 `sql/books.sql` 已移除，其中的 `DROP DATABASE` 不再位于默认初始化路径；只想安全初始化请用 `sql/init.sql`，`sql/reset.sql` 仅限本地课程/专用测试实例。
-- `init.sql` 不会修改已存在的旧表结构，不是迁移工具。旧版本地 `books` 库需要 `reset.sql` 重建（会丢数据）或手写 `ALTER TABLE` 迁移，才能获得 `parent_id` 可空自引用外键、`price_log` 外键及全部显式 `ON DELETE RESTRICT`。
-- `book_classify.parent_id` 的顶级值从 `0` 变为 `NULL`；读取分类层级的查询/示例若假设 `0` 需要同步调整。
-- 直接修改 `book_borrow.borrow_status`、`user_id`、`book_id` 或直接删除借阅记录现在会失败（SQLSTATE 45000 / errno 1644）；归还/遗失必须通过插入 `book_return` / `book_lose` 完成。
-- 在 `autocommit=1` 的连接里单条 `CALL p_borrow_transaction(...)` 不再等于一个受保护事务：过程不提交/回滚，成功语句由自动提交立即生效；调用方应在自己的 `START TRANSACTION` 内调用并按 `@msg` 决定提交或回滚。
-- 库存防绕过只覆盖借阅状态与借阅行；`book.stock` / `book.total` 仍可直接更新，未新增库存调整触发器。
-- MySQL 8.0 工作流已配置但本机没有 Docker daemon，未在本地实测；不把 CI 预先标记为通过。
+初始课程项目：拆分 `init` 与 `reset` 入口、消除库存与状态绕过、调用方掌控事务、外键与约束补全、加入真实数据库集成测试与 MySQL 8 工作流。详情见 `README.md` 与 `docs/schema.md`。

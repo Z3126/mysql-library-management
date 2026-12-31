@@ -71,8 +71,8 @@ jobs:
           echo "MySQL did not become ready in time" >&2
           exit 1
 
-      - name: Initialize schema with safe entry
-        run: mysql --protocol=TCP --host=127.0.0.1 --port=3306 --user=root --default-character-set=utf8mb4 < sql/init.sql
+      - name: Initialize schema with portable entry
+        run: python tools/db_runner.py init
 
       - name: Run integration tests
         run: python -m unittest discover -s tests -v

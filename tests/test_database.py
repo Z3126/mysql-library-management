@@ -1,4 +1,4 @@
-"""数据库集成测试：每个会写数据的用例都通过 sql/reset.sql 重建 books 库，不依赖已有数据。
+"""数据库集成测试：每个会写数据的用例都通过 tools/db_runner.py reset 重建 books 库，不依赖已有数据。
 
 先安装依赖并准备一个可连接的 MySQL / MariaDB 实例，在仓库根目录运行：
     python -m pip install -r requirements-dev.txt
@@ -7,8 +7,9 @@
 连接参数从环境变量读取：MYSQL_HOST、MYSQL_PORT、MYSQL_USER、MYSQL_PWD、MYSQL_BIN。
 MYSQL_BIN 可指向 mysql、mariadb 或它们的绝对路径；Linux / macOS 下默认 mysql 即可。
 
-测试入口是新的 sql/reset.sql（仅用于本地课程库 / 专用测试实例），它会执行
-DROP DATABASE IF EXISTS books 并重新写入示例数据；不要把测试指向存有需要保留数据的实例。
+测试入口是 tools/db_runner.py reset --reset-local-books（仅用于本机回环地址上的课程库 /
+专用测试实例），它会 DROP DATABASE IF EXISTS books 并重新写入示例数据；
+不要把测试指向存有需要保留数据的实例。连接会话显式设置完整 sql_mode。
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import unittest
 from decimal import Decimal
@@ -62,7 +64,29 @@ def mysql_command(database=None):
 
 
 def run_sql_file(path, timeout=90):
-    """用命令行客户端执行一个 SQL 文件；工作目录固定为仓库根目录（SOURCE 相对路径依赖它）。"""
+    """执行入口脚本：init.sql / reset.sql 交给 tools/db_runner.py（经标准输入，跨平台无 SOURCE）。
+
+    其他 SQL 文件仍直接用客户端执行（用于验证“裸喂客户端”场景，例如 reset.sql 不应删库）。
+    """
+    name = Path(path).name
+    if name in ("init.sql", "reset.sql"):
+        cmd = [sys.executable, str(ROOT / "tools" / "db_runner.py"), "init" if name == "init.sql" else "reset"]
+        if name == "reset.sql":
+            cmd.append("--reset-local-books")
+        env = os.environ.copy()
+        env.update({
+            "MYSQL_HOST": HOST, "MYSQL_PORT": str(PORT), "MYSQL_USER": USER,
+            "MYSQL_PWD": PASSWORD, "MYSQL_BIN": MYSQL_BIN,
+        })
+        result = subprocess.run(cmd, env=env, cwd=str(ROOT), capture_output=True, timeout=timeout)
+        if result.returncode:
+            raise RuntimeError(
+                f"{name} 执行失败：\n"
+                + result.stderr.decode("utf-8", errors="replace")
+                + result.stdout.decode("utf-8", errors="replace")
+            )
+        return
+
     env = os.environ.copy()
     if PASSWORD:
         env["MYSQL_PWD"] = PASSWORD
@@ -85,7 +109,7 @@ def bootstrap() -> None:
 
 
 def connect():
-    return pymysql.connect(
+    conn = pymysql.connect(
         host=HOST,
         port=PORT,
         user=USER,
@@ -94,6 +118,12 @@ def connect():
         charset="utf8mb4",
         autocommit=True,
     )
+    with conn.cursor() as cur:
+        cur.execute(
+            "SET SESSION sql_mode = 'STRICT_ALL_TABLES,ONLY_FULL_GROUP_BY,NO_ZERO_IN_DATE,"
+            "NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'"
+        )
+    return conn
 
 
 class DatabaseTestCase(unittest.TestCase):
@@ -152,10 +182,10 @@ class DatabaseTestCase(unittest.TestCase):
         return caught.exception
 
     def assert_inventory_consistent(self):
-        """库存口径：每本书 total − stock = 该书 borrow_status IN (0, 2) 的行数。"""
+        """库存口径（在架模型）：每本书 total − stock = 该书 borrow_status = 0（未还）的行数。"""
         rows = self.rows(
             """SELECT k.book_id, k.total, k.stock,
-                      COALESCE(SUM(b.borrow_status IN (0, 2)), 0) AS out_qty
+                      COALESCE(SUM(b.borrow_status = 0), 0) AS out_qty
                FROM book k LEFT JOIN book_borrow b ON b.book_id = k.book_id
                GROUP BY k.book_id, k.total, k.stock ORDER BY k.book_id"""
         )
@@ -202,7 +232,7 @@ class SchemaTests(DatabaseTestCase):
             "user_info_view", "user_book_borrow_view", "user_book_return_view",
             "v_user_safe_info", "v_borrow_info", "v_overdue_records",
             "v_user_borrow_stats", "v_book_hot", "v_top_reader",
-            "v_classify_assets", "v_demo_temp",
+            "v_classify_assets",
         }
         self.assertEqual(actual, expected)
 
@@ -219,7 +249,7 @@ class SchemaTests(DatabaseTestCase):
         self.assertEqual(
             {n for n, t in routines.items() if t == "PROCEDURE"},
             {"p_generate_report", "p_top_reader_report", "p_overdue_users",
-             "p_book_lose_report", "p_borrow_transaction"},
+             "p_book_lose_report", "p_borrow_transaction", "p_archive_book"},
         )
         triggers = {
             r[0]
@@ -258,7 +288,7 @@ class SchemaTests(DatabaseTestCase):
             checks,
             {"chk_book_price", "chk_book_stock", "chk_book_cd", "chk_user_gender",
              "chk_borrow_dates", "chk_appoint_status", "chk_lose_compensate",
-             "chk_borrow_status"},
+             "chk_borrow_status", "chk_book_archived"},
         )
 
 
@@ -275,10 +305,10 @@ class SeedDataTests(DatabaseTestCase):
             with self.subTest(table=table):
                 self.assertEqual(self.one(f"SELECT COUNT(*) FROM `{table}`"), count)
 
-    def test_stock_matches_total_minus_unreturned_or_lost(self):
+    def test_stock_matches_total_minus_unreturned(self):
         rows = self.rows(
             """SELECT k.book_id, k.total, k.stock,
-                      COALESCE(SUM(b.borrow_status IN (0, 2)), 0) AS out_qty
+                      COALESCE(SUM(b.borrow_status = 0), 0) AS out_qty
                FROM book k LEFT JOIN book_borrow b ON b.book_id = k.book_id
                GROUP BY k.book_id, k.total, k.stock ORDER BY k.book_id"""
         )
@@ -305,13 +335,18 @@ class SeedDataTests(DatabaseTestCase):
             "SELECT COUNT(*) FROM book_borrow WHERE DATE(due_date) < DATE(borrow_date)"
         ), 0)
 
-    def test_demo_passwords_are_bcrypt_hashes_not_plaintext(self):
-        rows = self.rows("SELECT login_name, password FROM user ORDER BY user_id")
-        for login_name, password in rows:
-            with self.subTest(login=login_name):
-                self.assertNotEqual(password, "123456")
-                self.assertRegex(password, r"^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$")
-                self.assertEqual(len(password), 60)
+    def test_demo_users_store_no_sensitive_credentials(self):
+        columns = {
+            row[0] for row in self.rows(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'user'"
+            )
+        }
+        self.assertTrue({"password", "id_card", "phone"}.isdisjoint(columns))
+        self.assertEqual(
+            [row[0] for row in self.rows("SELECT login_name FROM user ORDER BY user_id")],
+            ["xiaogang", "xiaoying", "damei", "admin"],
+        )
 
 
 class CheckConstraintTests(DatabaseTestCase):
@@ -320,8 +355,8 @@ class CheckConstraintTests(DatabaseTestCase):
     def test_user_gender_rejects_unknown_value_but_accepts_null_and_examples(self):
         self.assertEqual(self.one("SELECT COUNT(*) FROM user WHERE gender IS NULL"), 0)
         self.assert_rejected(
-            "INSERT INTO user(user_name,login_name,password,gender,role_id) "
-            "VALUES('测试','test_gender','x','未知',1)",
+            "INSERT INTO user(user_name,login_name,gender,role_id) "
+            "VALUES('测试','test_gender','未知',1)",
         )
         self.assertEqual(self.one("SELECT COUNT(*) FROM user WHERE login_name='test_gender'"), 0)
 
@@ -416,7 +451,11 @@ class ViewTests(DatabaseTestCase):
             "SELECT user_id,user_name,borrow_count FROM v_top_reader "
             "ORDER BY borrow_count DESC, user_id ASC"
         )
-        self.assertEqual(rows, [(2, "小影", 5), (1, "小刚", 4), (3, "大梅", 4)])
+        # 并列第 2 名全部保留（DENSE_RANK 窗口函数，不再用 LIMIT 3 截断）。
+        self.assertEqual(
+            rows,
+            [(2, "小影", 5), (1, "小刚", 4), (3, "大梅", 4), (4, "admin", 4)],
+        )
 
     def test_borrow_stats_keeps_users_with_zero(self):
         # 给统计视图增加用户不必要；先确认四位种子用户与借阅表逐人计数一致。
@@ -448,9 +487,9 @@ class ViewTests(DatabaseTestCase):
         self.assertEqual(
             rows,
             [
-                (1, "E 军事", 1, Decimal("500"), Decimal("38246.40")),
+                (1, "E 军事", 1, Decimal("499"), Decimal("38246.40")),
                 (2, "F 经济", 1, Decimal("500"), Decimal("24900.10")),
-                (3, "T 工业技术", 2, Decimal("3000"), Decimal("219120.80")),
+                (3, "T 工业技术", 2, Decimal("2998"), Decimal("219120.80")),
             ],
         )
 
@@ -902,8 +941,10 @@ class InitScriptSafetyTests(DatabaseTestCase):
         init_text = (SQL_DIR / "init.sql").read_text(encoding="utf-8")
         self.assertIn("CREATE DATABASE IF NOT EXISTS", init_text)
         reset_text = (SQL_DIR / "reset.sql").read_text(encoding="utf-8")
-        self.assertIn("仅限本地课程环境", reset_text)
-        self.assertIn("DROP DATABASE IF EXISTS `books`;", reset_text)
+        self.assertIn("仅限本地课程", reset_text)
+        self.assertIn("--reset-local-books", reset_text)
+        self.assertNotIn("DROP DATABASE IF EXISTS `books`;", reset_text)
+        self.assertIn("安全说明", reset_text)
 
     def test_safe_init_is_rerunnable_and_preserves_existing_data(self):
         self.execute("INSERT INTO dept(dept_id,dept_name,remark) VALUES(950,'初始化保留测试','keep')")
@@ -936,9 +977,10 @@ class ReportTests(DatabaseTestCase):
     def test_top_reader_report(self):
         sets = self.call_sets("p_top_reader_report")
         text = "\n".join(str(cell) for rows in sets for row in rows for cell in row)
-        for piece in ("读者借阅排行榜 Top3", "小影", "小刚", "大梅", "第1名", "第2名", "第3名"):
+        for piece in ("读者借阅排行榜 Top3", "小影", "小刚", "大梅", "第1名", "第2名"):
             with self.subTest(piece=piece):
                 self.assertIn(piece, text)
+        self.assertEqual(text.count("第2名"), 3, text)
 
     def test_overdue_report_contains_only_positive_fines(self):
         sets = self.call_sets("p_overdue_users")

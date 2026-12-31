@@ -3,6 +3,8 @@
    输出对象数量与各表示例行数；由 init.sql / reset.sql 在最后载入。
    ============================================================================= */
 
+SET SESSION sql_mode = 'STRICT_ALL_TABLES,ONLY_FULL_GROUP_BY,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION';
+
 USE `books`;
 
 SELECT '初始化完成' AS step, DATABASE() AS db_name, @@character_set_database AS charset;

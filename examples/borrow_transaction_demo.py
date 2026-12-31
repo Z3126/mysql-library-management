@@ -1,6 +1,6 @@
 """调用方掌控事务的借书示例。
 
-用法（在仓库根目录，先执行 sql/init.sql 或 sql/reset.sql）：
+用法（先执行任一入口：python tools/db_runner.py init 或 reset --reset-local-books）：
     python -m pip install -r requirements-dev.txt
     python examples/borrow_transaction_demo.py [user_id] [book_id]
 
