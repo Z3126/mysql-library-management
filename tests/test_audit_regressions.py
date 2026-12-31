@@ -129,6 +129,10 @@ class AuditRegressionTests(DatabaseTestCase):
                 self.assertEqual(routine[1], "INVOKER")
 
     def test_objects_work_after_installer_definer_is_dropped_and_from_another_account(self):
+        # MySQL 8 会保护 SYSTEM_USER（如 root）创建的存储对象，非 SYSTEM_USER 账号
+        # 不能 DROP 这些对象。先由 root 清掉上一轮安装留下的视图/例程/触发器，
+        # 让 audit_definer 执行的是“受限账号全新安装”，而不是接管 root 的对象。
+        self.drop_program_objects()
         self.drop_user(DEFINER_USER)
         self.drop_user(READER_USER)
         self.drop_user(APP_USER)
@@ -187,6 +191,24 @@ class AuditRegressionTests(DatabaseTestCase):
             self.execute(f"DROP USER IF EXISTS {quoted(DEFINER_USER)}")
             self.execute(f"DROP USER IF EXISTS {quoted(READER_USER)}")
             self.execute(f"DROP USER IF EXISTS {quoted(APP_USER)}")
+
+    def drop_program_objects(self):
+        """由当前（root）账号清掉 DATABASE 中的存储对象，保留表和数据。"""
+        for routine_type, name in self.rows(
+            "SELECT ROUTINE_TYPE, ROUTINE_NAME FROM information_schema.ROUTINES "
+            "WHERE ROUTINE_SCHEMA=%s", DATABASE,
+        ):
+            self.execute(f"DROP {routine_type} `{DATABASE}`.`{name}`")
+        for name in self.rows(
+            "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=%s",
+            DATABASE,
+        ):
+            self.execute(f"DROP TRIGGER `{DATABASE}`.`{name[0]}`")
+        for name in self.rows(
+            "SELECT TABLE_NAME FROM information_schema.VIEWS WHERE TABLE_SCHEMA=%s",
+            DATABASE,
+        ):
+            self.execute(f"DROP VIEW `{DATABASE}`.`{name[0]}`")
 
     # ---------- 最小权限应用账号 ----------
     def test_minimal_app_account_can_run_real_workflows_but_not_ddl(self):
